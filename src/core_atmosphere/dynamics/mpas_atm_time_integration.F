@@ -8904,7 +8904,7 @@ module atm_time_integration
          call mpas_log_write('global min, max u $r $r', realArgs=(/global_scalar_min, global_scalar_max/))
       end if
 
-      if (config_print_global_minmax_sca) then
+      if (conig_print_global_minmax_sca) then
          if (.not. (config_print_global_minmax_vel .or. config_print_detailed_minmax_vel)) then
             call mpas_log_write('')
          end if
