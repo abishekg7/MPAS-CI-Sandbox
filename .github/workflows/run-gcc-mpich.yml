@@ -1,0 +1,23 @@
+# Reproducibility tests: GNU + MPICH (CPU)
+# On the 240km and 120km CI cases: base (4 ranks) vs 15 ranks, vs a restarted
+# run, and, with OPENMP=true in build_options, vs 4 ranks x 2 OpenMP threads.
+# See _test-runs.yml.
+
+name: "Run tests: GNU+MPICH (CPU)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_options:
+        description: 'Extra MPAS build options, KEY=VALUE separated by spaces (e.g. OPENMP=true to add the OpenMP test). See .github/scripts/build-options.sh.'
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  test:
+    uses: ./.github/workflows/_test-runs.yml
+    with:
+      build-options: ${{ inputs.build_options }}
+      compiler: gcc
+      mpi: mpich

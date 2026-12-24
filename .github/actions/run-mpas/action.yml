@@ -54,6 +54,26 @@ inputs:
     required: false
     default: 'false'
 
+  namelist-overrides:
+    description: >
+      Extra namelist.atmosphere settings, one "option = value" per line (e.g.
+      "config_do_restart = true"). Each option must already be in the test case
+      namelist; its value is replaced. Applied after run-duration. Empty by default.
+    required: false
+    default: ''
+  extra-files:
+    description: >
+      Files to copy into the run directory before the run, one path per line
+      (e.g. a partition file or a restart file). Empty by default.
+    required: false
+    default: ''
+  omp-threads:
+    description: >
+      OpenMP threads per MPI rank (sets OMP_NUM_THREADS; also OMP_STACKSIZE=64M and
+      OMP_WAIT_POLICY=PASSIVE unless already set). Empty (default) leaves the OpenMP
+      environment alone.
+    required: false
+    default: ''
 outputs:
   log-dir:
     description: 'Directory containing log files'
@@ -102,9 +122,25 @@ runs:
         chmod +x ${{ inputs.executable }}
         ln -sf $(realpath ${{ inputs.executable }}) "${WORKDIR}/atmosphere_model"
 
+    - name: Copy extra files
+      if: ${{ inputs.extra-files != '' }}
+      shell: bash
+      env:
+        EXTRA_FILES: ${{ inputs.extra-files }}
+        WORKDIR: ${{ steps.config.outputs.workdir }}
+      run: |
+        while IFS= read -r f; do
+          [ -n "${f//[[:space:]]/}" ] || continue
+          [ -f "${f}" ] || { echo "::error::extra-files: ${f} not found"; exit 1; }
+          cp -f "${f}" "${WORKDIR}/"
+          echo "Copied ${f} -> ${WORKDIR}/"
+        done <<<"${EXTRA_FILES}"
+
     - name: Configure namelist overrides
       shell: bash
       working-directory: ${{ steps.config.outputs.workdir }}
+      env:
+        NAMELIST_OVERRIDES: ${{ inputs.namelist-overrides }}
       run: |
         if [ -n "${{ inputs.run-duration }}" ]; then
           DURATION="${{ inputs.run-duration }}"
@@ -118,8 +154,24 @@ runs:
           echo "Overrode restart output_interval = '${RESTART}'"
         fi
 
+        if [ -n "${NAMELIST_OVERRIDES}" ]; then
+          while IFS= read -r line; do
+            [ -n "${line//[[:space:]]/}" ] || continue
+            if [[ ! ${line} =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*([^[:space:]](.*[^[:space:]])?)[[:space:]]*$ ]]; then
+              echo "::error::namelist-overrides: expected 'option = value', got: ${line}"; exit 1
+            fi
+            OPT="${BASH_REMATCH[1]}" VAL="${BASH_REMATCH[2]}"
+            if ! grep -qE "^[[:space:]]*${OPT}[[:space:]]*=" namelist.atmosphere; then
+              echo "::error::namelist-overrides: ${OPT} is not in namelist.atmosphere"; exit 1
+            fi
+            VAL_ESC=$(printf '%s' "${VAL}" | sed 's/[\\&|]/\\&/g')
+            sed -i -E "s|^([[:space:]]*)${OPT}[[:space:]]*=.*$|\\1${OPT} = ${VAL_ESC}|" namelist.atmosphere
+            echo "Overrode ${OPT} = ${VAL}"
+          done <<<"${NAMELIST_OVERRIDES}"
+        fi
+
         echo "=== Namelist ==="
-        grep config_run_duration namelist.atmosphere
+        grep -E "config_(run_duration|start_time|do_restart)" namelist.atmosphere
 
     - name: Enable GPU-aware MPI halos
       if: ${{ inputs.gpu-aware-mpi == 'true' }}
@@ -166,6 +218,12 @@ runs:
           source "${GITHUB_WORKSPACE}/.github/scripts/gpu-aware-mpi-env.sh"
         fi
 
+        if [ -n "${{ inputs.omp-threads }}" ]; then
+          export OMP_NUM_THREADS="${{ inputs.omp-threads }}"
+          export OMP_STACKSIZE="${OMP_STACKSIZE:-64M}"
+          export OMP_WAIT_POLICY="${OMP_WAIT_POLICY:-PASSIVE}"
+        fi
+
         ulimit -s unlimited 2>/dev/null || echo "Warning: Could not set unlimited stack size"
 
         echo "=== Run configuration ==="
@@ -174,6 +232,7 @@ runs:
         echo "  MPI_IMPL: ${MPI_IMPL:-auto}"
         echo "  MPI_FLAGS: ${MPI_FLAGS}"
         echo "  GPU-aware MPI: ${{ inputs.gpu-aware-mpi }}"
+        echo "  OpenMP threads: ${OMP_NUM_THREADS:-unset}"
         echo "  Stack limit: $(ulimit -s)"
         echo "  Available CPUs: $(nproc 2>/dev/null || echo unknown)"
         echo "  Available RAM: $(free -m 2>/dev/null | awk '/^Mem:/{print $2 "MB"}' || echo unknown)"

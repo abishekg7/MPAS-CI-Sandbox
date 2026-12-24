@@ -1,0 +1,562 @@
+# Reusable workflow: build MPAS-A for a single compiler+MPI, then run
+# reproducibility tests on the CI test cases (240km and 120km by default).
+#
+# Same config/build structure as _test-compiler.yml. For each test case:
+#
+#   base     <base-ranks> MPI ranks, for the run duration in the case's namelist
+#   mpi      <mpi-ranks> MPI ranks (a different decomposition)
+#   restart  run to the restart point and write a restart file, then a second
+#            run starts from that file and finishes the run
+#   omp      <base-ranks> ranks x <omp-threads> OpenMP threads; only when the build
+#            options include OPENMP=true (the other runs then use 1 thread)
+#
+# Every run writes a restart file at the end time. mpi, restart and omp must
+# match base bit for bit in that file and in every history file they share
+# with base.
+#
+# The restart point is the latest time at or before half the run that is a
+# whole number of time steps and of the physics intervals (see
+# .github/scripts/run-test-times.py): 3 h of 6 h for 240km, 1 h of 2h36m for
+# 120km.
+#
+# Output files stay on the run jobs: each run uploads per-variable SHA-256
+# digests of its end-time restart file and its history files
+# (.github/scripts/nc-digest.py), and the compare job checks those
+# (.github/scripts/compare-digests.py). A 120km restart file is over 1 GB.
+#
+# Partition files for rank counts not in a test-data archive are made with
+# gpmetis in the prepare job.
+
+name: _test-runs
+
+permissions:
+  contents: read
+
+on:
+  workflow_call:
+    inputs:
+      compiler:
+        description: 'Compiler family (gcc, nvhpc, oneapi)'
+        required: true
+        type: string
+      mpi:
+        description: 'MPI implementation (mpich, openmpi)'
+        required: true
+        type: string
+      resolutions:
+        description: 'JSON array of test cases (RELEASE_TESTDATA_* in ci-config.env)'
+        required: false
+        type: string
+        default: '["240km", "120km"]'
+      base-ranks:
+        description: 'MPI ranks for the base, restart and omp runs'
+        required: false
+        type: number
+        default: 4
+      mpi-ranks:
+        description: 'MPI ranks for the mpi run'
+        required: false
+        type: number
+        default: 15
+      omp-threads:
+        description: 'OpenMP threads per rank for the omp run (OPENMP=true builds only)'
+        required: false
+        type: number
+        default: 2
+      run-timeout:
+        description: 'Timeout in minutes for each model run'
+        required: false
+        type: number
+        default: 90
+      precision:
+        description: 'Floating-point precision (single or double); PRECISION in build-options overrides it'
+        required: false
+        type: string
+        default: 'double'
+      use-pio:
+        description: 'Build with PIO instead of SMIOL'
+        required: false
+        type: boolean
+        default: false
+      mpas-repository:
+        description: 'MPAS source repo (e.g. MPAS-Dev/MPAS-Model). Empty = this repo.'
+        required: false
+        type: string
+        default: ''
+      mpas-ref:
+        description: 'Git ref in the MPAS source repo (branch, tag, SHA)'
+        required: false
+        type: string
+        default: ''
+      build-options:
+        description: >
+          Extra MPAS build options, space-separated KEY=VALUE (e.g. "DEBUG=true OPENMP=true").
+          Validated by .github/scripts/build-options.sh; needs CORE=atmosphere.
+          OPENMP=true adds the omp test.
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  config:
+    name: Resolve Config
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.container.outputs.image }}
+      precision: ${{ steps.opts.outputs.precision || inputs.precision }}
+      make-options: ${{ steps.opts.outputs.make-options }}
+      io: ${{ inputs.use-pio && 'pio' || 'smiol' }}
+      openmp: ${{ steps.plan.outputs.openmp }}
+      cases: ${{ steps.plan.outputs.cases }}
+      runs: ${{ steps.plan.outputs.runs }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - uses: ./.github/actions/resolve-container
+        id: container
+        with:
+          compiler: ${{ inputs.compiler }}
+          mpi: ${{ inputs.mpi }}
+
+      - name: Validate build options
+        id: opts
+        shell: bash
+        env:
+          BUILD_OPTIONS: ${{ inputs.build-options }}
+          PRECISION: ${{ inputs.precision }}
+        run: |
+          case "${PRECISION}" in
+            single|double) ;;
+            *) echo "::error::precision must be single or double (got '${PRECISION}')"; exit 1 ;;
+          esac
+          bash .github/scripts/build-options.sh --core atmosphere --deny OPENACC,USE_PIO2 -- "${BUILD_OPTIONS}" >>"$GITHUB_OUTPUT"
+          if [ -n "${BUILD_OPTIONS}" ]; then
+            echo "**Build options:** \`${BUILD_OPTIONS}\`" >>"$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Plan runs
+        id: plan
+        shell: bash
+        env:
+          RESOLUTIONS: ${{ inputs.resolutions }}
+          MAKE_OPTIONS: ${{ steps.opts.outputs.make-options }}
+          BASE_RANKS: ${{ inputs.base-ranks }}
+          MPI_RANKS: ${{ inputs.mpi-ranks }}
+          OMP_THREADS: ${{ inputs.omp-threads }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          source .github/ci-config.env
+
+          jq -e 'type == "array" and length >= 1 and all(.[]; type == "string" and test("^[a-zA-Z0-9._-]+$"))' <<<"${RESOLUTIONS}" >/dev/null \
+            || fail "resolutions must be a JSON array of test case names"
+          for r in $(jq -r '.[]' <<<"${RESOLUTIONS}"); do
+            var="RELEASE_TESTDATA_$(tr '[:lower:]-' '[:upper:]_' <<<"${r}")"
+            [ -n "${!var:-}" ] || fail "no test data for '${r}': ${var} is not in .github/ci-config.env"
+          done
+          (( BASE_RANKS >= 1 )) || fail "base-ranks must be at least 1"
+          (( MPI_RANKS >= 1 && MPI_RANKS != BASE_RANKS )) || fail "mpi-ranks must be at least 1 and differ from base-ranks (${BASE_RANKS})"
+
+          OPENMP=false
+          [[ " ${MAKE_OPTIONS} " == *" OPENMP=true "* ]] && OPENMP=true
+          if [ "${OPENMP}" = true ]; then
+            (( OMP_THREADS >= 2 )) || fail "omp-threads must be at least 2"
+            THREADS=1
+          else
+            THREADS=''   # non-OpenMP build: leave the OpenMP environment alone
+          fi
+
+          RUNS=$(jq -c --argjson base "${BASE_RANKS}" --argjson mpi "${MPI_RANKS}" \
+              --argjson omp "${OMP_THREADS}" --arg threads "${THREADS}" --argjson openmp "${OPENMP}" '
+            [.[] as $res |
+              ({test: "base", ranks: $base, threads: $threads, label: "\($base) ranks"},
+               {test: "mpi", ranks: $mpi, threads: $threads, label: "\($mpi) ranks"},
+               {test: "restart", ranks: $base, threads: $threads, label: "\($base) ranks, restarted"},
+               (if $openmp then {test: "omp", ranks: $base, threads: ($omp | tostring),
+                                 label: "\($base) ranks x \($omp) threads"} else empty end))
+              | . + {res: $res, ranks: (.ranks | tostring)}]' <<<"${RESOLUTIONS}")
+
+          echo "openmp=${OPENMP}" >>"$GITHUB_OUTPUT"
+          echo "cases=$(jq -c . <<<"${RESOLUTIONS}")" >>"$GITHUB_OUTPUT"
+          echo "runs=${RUNS}" >>"$GITHUB_OUTPUT"
+          echo "OpenMP build: ${OPENMP}"
+          jq -r '.[] | "\(.res) \(.test): \(.label)"' <<<"${RUNS}"
+
+  prepare:
+    needs: config
+    strategy:
+      fail-fast: false
+      matrix:
+        res: ${{ fromJSON(needs.config.outputs.cases) }}
+    name: Prepare ${{ matrix.res }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - name: Download test case
+        uses: ./.github/actions/download-testdata
+        with:
+          resolution: ${{ matrix.res }}
+          dest-dir: case
+
+      - name: Run times and partition files
+        shell: bash
+        env:
+          RES: ${{ matrix.res }}
+          RANKS: ${{ inputs.base-ranks }} ${{ inputs.mpi-ranks }}
+        run: |
+          set -euo pipefail
+          mkdir -p case-info
+          python3 .github/scripts/run-test-times.py case/namelist.atmosphere > case-info/times.json
+          PREFIX=$(sed -n "s/^[[:space:]]*config_block_decomp_file_prefix[[:space:]]*=[[:space:]]*'\([^']*\)'.*/\1/p" case/namelist.atmosphere)
+          [ -n "${PREFIX}" ] || { echo "::error::no config_block_decomp_file_prefix in ${RES} namelist"; exit 1; }
+          jq --arg prefix "${PREFIX}" '. + {partition_prefix: $prefix}' case-info/times.json > case-info/info.json
+          rm case-info/times.json
+
+          for n in ${RANKS}; do
+            (( n > 1 )) || continue                      # 1 rank reads no partition file
+            if [ -f "case/${PREFIX}${n}" ]; then
+              cp "case/${PREFIX}${n}" case-info/
+              echo "${PREFIX}${n}: from the test-data archive"
+            else
+              GRAPH="case/${PREFIX%.part.}"
+              [ -f "${GRAPH}" ] || { echo "::error::no ${PREFIX}${n} and no ${GRAPH} to partition"; exit 1; }
+              command -v gpmetis >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq metis >/dev/null; }
+              gpmetis -minconn -contig -niter=200 "${GRAPH}" "${n}" >/dev/null
+              mv "${GRAPH}.part.${n}" case-info/
+              echo "${PREFIX}${n}: made with gpmetis"
+            fi
+          done
+
+          jq . case-info/info.json
+          jq -r --arg res "${RES}" '"**\($res):** \(.steps) steps of \(.dt) s, \(.start) to \(.end); restart at \(.mid) (step \(.mid_steps))"' \
+            case-info/info.json >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Upload case info
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: case-${{ inputs.compiler }}-${{ inputs.mpi }}-${{ matrix.res }}
+          path: case-info/
+          retention-days: 1
+
+  build:
+    needs: config
+    name: Build (${{ inputs.compiler }}, ${{ inputs.mpi }}, ${{ needs.config.outputs.io }})
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ needs.config.outputs.image }}
+
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          repository: ${{ inputs.mpas-repository || github.repository }}
+          ref: ${{ inputs.mpas-ref || '' }}
+          submodules: 'true'
+          persist-credentials: false
+
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        if: ${{ inputs.mpas-repository != '' }}
+        with:
+          path: _ci
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - name: Overlay CI infrastructure
+        if: ${{ inputs.mpas-repository != '' }}
+        shell: bash
+        env:
+          SRC_REPO: ${{ inputs.mpas-repository }}
+          SRC_REF: ${{ inputs.mpas-ref }}
+        run: |
+          cp -r _ci/.github . && rm -rf _ci
+          echo "## Source: ${SRC_REPO}@${SRC_REF}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build MPAS-A (${{ needs.config.outputs.precision }} precision)
+        uses: ./.github/actions/build-mpas
+        with:
+          compiler: ${{ inputs.compiler }}
+          use-pio: ${{ inputs.use-pio && 'true' || 'false' }}
+          precision: ${{ needs.config.outputs.precision }}
+          make-options: ${{ needs.config.outputs.make-options }}
+
+      - name: Upload executable
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: exe-runs-${{ inputs.compiler }}-${{ inputs.mpi }}-${{ needs.config.outputs.io }}
+          path: atmosphere_model
+          retention-days: 1
+
+  run:
+    needs: [config, prepare, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.config.outputs.runs) }}
+
+    name: ${{ matrix.res }} ${{ matrix.test }} (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ needs.config.outputs.image }}
+
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - name: Download executable
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: exe-runs-${{ inputs.compiler }}-${{ inputs.mpi }}-${{ needs.config.outputs.io }}
+
+      - name: Download case info
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: case-${{ inputs.compiler }}-${{ inputs.mpi }}-${{ matrix.res }}
+          path: case-info
+
+      - name: Read case info
+        id: info
+        shell: bash
+        env:
+          RANKS: ${{ matrix.ranks }}
+        run: |
+          set -euo pipefail
+          for k in start mid end full first second partition_prefix; do
+            echo "${k}=$(jq -r ".${k}" case-info/info.json)" >>"$GITHUB_OUTPUT"
+          done
+          # MPAS file names write times as YYYY-MM-DD_hh.mm.ss
+          MID=$(jq -r .mid case-info/info.json); END=$(jq -r .end case-info/info.json)
+          echo "mid_restart=restart.${MID//:/.}.nc" >>"$GITHUB_OUTPUT"
+          echo "end_restart=restart.${END//:/.}.nc" >>"$GITHUB_OUTPUT"
+          PART=''
+          if (( RANKS > 1 )); then
+            PART="case-info/$(jq -r .partition_prefix case-info/info.json)${RANKS}"
+            [ -f "${PART}" ] || { echo "::error::${PART} missing"; exit 1; }
+          fi
+          echo "partition=${PART}" >>"$GITHUB_OUTPUT"
+          jq . case-info/info.json
+
+      # --- base / mpi / omp: one run over the whole duration ---------------
+      - name: Run MPAS-A (${{ matrix.label }})
+        if: ${{ matrix.test != 'restart' }}
+        uses: ./.github/actions/run-mpas
+        with:
+          executable: ./atmosphere_model
+          resolution: ${{ matrix.res }}
+          working-dir: run-${{ matrix.test }}
+          num-procs: ${{ matrix.ranks }}
+          omp-threads: ${{ matrix.threads }}
+          mpi-impl: ${{ inputs.mpi }}
+          run-timeout: ${{ inputs.run-timeout }}
+          restart-interval: ${{ steps.info.outputs.full }}
+          extra-files: ${{ steps.info.outputs.partition }}
+          strict-exit-check: 'false'
+
+      # --- restart: start -> mid, then mid -> end from the restart file ----
+      - name: Run MPAS-A to the restart point (${{ steps.info.outputs.mid }})
+        if: ${{ matrix.test == 'restart' }}
+        uses: ./.github/actions/run-mpas
+        with:
+          executable: ./atmosphere_model
+          resolution: ${{ matrix.res }}
+          working-dir: run-restart-1
+          num-procs: ${{ matrix.ranks }}
+          omp-threads: ${{ matrix.threads }}
+          mpi-impl: ${{ inputs.mpi }}
+          run-timeout: ${{ inputs.run-timeout }}
+          run-duration: ${{ steps.info.outputs.first }}
+          restart-interval: ${{ steps.info.outputs.first }}
+          extra-files: ${{ steps.info.outputs.partition }}
+          strict-exit-check: 'false'
+
+      - name: Check restart file
+        if: ${{ matrix.test == 'restart' }}
+        shell: bash
+        env:
+          F: run-restart-1/${{ steps.info.outputs.mid_restart }}
+        run: |
+          [ -f "${F}" ] || { echo "::error::first run wrote no ${F}"; ls -la run-restart-1; exit 1; }
+          echo "${F}: $(du -h "${F}" | cut -f1)"
+
+      - name: Restart MPAS-A from ${{ steps.info.outputs.mid }} to the end
+        if: ${{ matrix.test == 'restart' }}
+        uses: ./.github/actions/run-mpas
+        with:
+          executable: ./atmosphere_model
+          resolution: ${{ matrix.res }}
+          working-dir: run-restart-2
+          num-procs: ${{ matrix.ranks }}
+          omp-threads: ${{ matrix.threads }}
+          mpi-impl: ${{ inputs.mpi }}
+          run-timeout: ${{ inputs.run-timeout }}
+          run-duration: ${{ steps.info.outputs.second }}
+          restart-interval: ${{ steps.info.outputs.second }}
+          namelist-overrides: |
+            config_start_time = '${{ steps.info.outputs.mid }}'
+            config_do_restart = true
+          extra-files: |
+            ${{ steps.info.outputs.partition }}
+            run-restart-1/${{ steps.info.outputs.mid_restart }}
+          strict-exit-check: 'false'
+
+      # --- digests of the outputs -----------------------------------------
+      - name: Check runs completed
+        shell: bash
+        run: |
+          set -euo pipefail
+          for d in run-*/; do
+            LOG="${d}log.atmosphere.0000.out"
+            [ -f "${LOG}" ] || { echo "::error::${LOG} not found"; exit 1; }
+            grep -q 'Finished running the atmosphere core' "${LOG}" \
+              || { echo "::error::${LOG}: model did not finish"; exit 1; }
+            NCRIT=$(sed -n 's/.*Critical error messages = *\([0-9]*\).*/\1/p' "${LOG}" | tail -1)
+            if [ -n "${NCRIT}" ] && [ "${NCRIT}" -ne 0 ]; then
+              echo "::error::${LOG} reports ${NCRIT} critical error(s)"; exit 1
+            fi
+            echo "${d}: finished"
+          done
+
+      - name: Install netCDF4 for Python
+        shell: bash
+        run: |
+          command -v python3 >/dev/null || dnf install -y -q python3
+          python3 -m pip --version >/dev/null 2>&1 || dnf install -y -q python3-pip
+          python3 -m pip install --quiet --disable-pip-version-check netCDF4 numpy
+
+      - name: Digest outputs
+        shell: bash
+        env:
+          TEST: ${{ matrix.test }}
+          END_RESTART: ${{ steps.info.outputs.end_restart }}
+        run: |
+          set -euo pipefail
+          # The end-time restart file comes from the (last) run; history files from all runs.
+          LAST=run-${TEST}; [ "${TEST}" = restart ] && LAST=run-restart-2
+          RESTART="${LAST}/${END_RESTART}"
+          [ -f "${RESTART}" ] || { echo "::error::no end-time restart file ${RESTART}"; ls -la "${LAST}"; exit 1; }
+          shopt -s nullglob
+          mkdir -p digest
+          python3 .github/scripts/nc-digest.py "digest/${TEST}.json" "${RESTART}" run-*/history.*.nc
+
+      - name: Upload digests
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: digest-${{ inputs.compiler }}-${{ inputs.mpi }}-${{ matrix.res }}-${{ matrix.test }}
+          path: digest/${{ matrix.test }}.json
+          retention-days: 7
+
+      - name: Upload logs and run configuration
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: logs-${{ inputs.compiler }}-${{ inputs.mpi }}-${{ matrix.res }}-${{ matrix.test }}
+          path: |
+            run-*/log.atmosphere.*
+            run-*/namelist.atmosphere
+            run-*/streams.atmosphere
+          if-no-files-found: ignore
+          retention-days: 7
+
+  compare:
+    needs: [config, build, run]
+    if: ${{ !cancelled() && needs.config.result == 'success' && needs.build.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        res: ${{ fromJSON(needs.config.outputs.cases) }}
+    name: Compare ${{ matrix.res }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - name: Download digests
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        continue-on-error: true
+        with:
+          pattern: digest-${{ inputs.compiler }}-${{ inputs.mpi }}-${{ matrix.res }}-*
+          path: digest
+          merge-multiple: true
+
+      - name: Download case info
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: case-${{ inputs.compiler }}-${{ inputs.mpi }}-${{ matrix.res }}
+          path: case-info
+
+      - name: Compare with base
+        shell: bash
+        env:
+          RES: ${{ matrix.res }}
+          RUNS: ${{ needs.config.outputs.runs }}
+          LABEL: ${{ inputs.compiler }}/${{ inputs.mpi }}/${{ needs.config.outputs.io }}, ${{ needs.config.outputs.precision }} precision
+        run: |
+          set -uo pipefail
+          END=$(jq -r .end case-info/info.json)
+          MID=$(jq -r .mid case-info/info.json)
+          RESTART="restart.${END//:/.}.nc"
+          {
+            echo "## ${RES} reproducibility (${LABEL})"
+            echo
+            echo "Reference: **base** ($(jq -r --arg r "${RES}" '.[] | select(.res == $r and .test == "base") | .label' <<<"${RUNS}")). Restart test restarts at ${MID}."
+            echo
+            echo "| Test | File | Result |"
+            echo "|---|---|---|"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+          if [ ! -f digest/base.json ]; then
+            echo "| base | | :x: base run failed, nothing to compare |" >>"$GITHUB_STEP_SUMMARY"
+            echo "::error::${RES}: base run produced no digests"; exit 1
+          fi
+
+          FAILED=0
+          for TEST in $(jq -r --arg r "${RES}" '.[] | select(.res == $r and .test != "base") | .test' <<<"${RUNS}"); do
+            TLABEL=$(jq -r --arg r "${RES}" --arg t "${TEST}" '.[] | select(.res == $r and .test == $t) | .label' <<<"${RUNS}")
+            if [ ! -f "digest/${TEST}.json" ]; then
+              echo "| ${TEST} (${TLABEL}) | | :x: run failed |" >>"$GITHUB_STEP_SUMMARY"
+              FAILED=1; continue
+            fi
+            # The end-time restart file is required; history files are compared where both runs wrote them.
+            HIST=$(jq -r --slurpfile t "digest/${TEST}.json" 'keys[] | select(startswith("history.")) | select(. as $k | $t[0] | has($k))' digest/base.json)
+            OUT=$(python3 .github/scripts/compare-digests.py digest/base.json "digest/${TEST}.json" "${RESTART}" ${HIST}) || FAILED=1
+            while IFS=$'\t' read -r FILE STATUS DETAIL; do
+              if [ "${STATUS}" = OK ]; then ICON=':white_check_mark:'; else ICON=':x:'; echo "::error::${RES} ${TEST} ${FILE}: ${DETAIL}"; fi
+              echo "| ${TEST} (${TLABEL}) | \`${FILE}\` | ${ICON} ${DETAIL} |" >>"$GITHUB_STEP_SUMMARY"
+            done <<<"${OUT}"
+          done
+          echo >>"$GITHUB_STEP_SUMMARY"
+          exit ${FAILED}
+
+  cleanup:
+    needs: [run, compare]
+    if: always()
+    runs-on: ubuntu-latest
+    name: Cleanup
+    permissions:
+      actions: write
+
+    steps:
+      # Scoped to this compiler+MPI so parallel callers in the same run
+      # (e.g. a compiler matrix) do not delete each other's artifacts.
+      # Digests and logs are kept (7 days) for later comparison and debugging.
+      - name: Delete temporary artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXE: exe-runs-${{ inputs.compiler }}-${{ inputs.mpi }}-
+          CASE: case-${{ inputs.compiler }}-${{ inputs.mpi }}-
+        shell: bash
+        run: |
+          gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" \
+            --paginate --jq '.artifacts[] | select(.name | startswith(env.EXE) or startswith(env.CASE)) | .id' \
+          | while read -r id; do
+              gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" || true
+            done || true
