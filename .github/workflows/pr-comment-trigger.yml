@@ -1,0 +1,252 @@
+# Run CI on a pull request by commenting a keyword command.
+#
+#   /ci <keyword> [<keyword> ...] [KEY=VALUE ...]
+#
+#   /ci gpu-mpich bfb-io                     run those workflows
+#   /ci cpu DEBUG=true                       ECT on all CPU toolchains, debug build
+#   /ci bfb PRECISION=double                 BFB tests in double precision
+#   /ci build CORE=init_atmosphere           compile init_atmosphere with each compiler
+#   /ci build-cuda PRECISION=double          compile OpenACC with NVHPC
+#   /ci help                                 list keywords and options
+#
+# The command must be the first line of a new comment. Each keyword maps to a
+# workflow_dispatch workflow (see WORKFLOWS / KEYGROUPS below), which is
+# dispatched on the PR's head branch, so the workflow files and code of that
+# branch are what runs. The runs appear under the Actions tab, not as PR checks;
+# the bot replies with links.
+#
+# Build options (KEY=VALUE) are validated by .github/scripts/build-options.sh
+# and passed as the build_options input. What each kind of workflow accepts:
+#   ect    ECT runs: CORE=atmosphere and PRECISION=double only
+#   bfb    BFB runs: CORE=atmosphere only; PRECISION overrides the workflow's
+#   build  compile-only (build-custom.yml): any supported option
+#   none   no build options
+# A workflow that cannot take the options is reported, not run.
+#
+# Who and what:
+#   - Only users with write (or higher) permission on this repo can trigger.
+#   - Only PRs whose head branch is in this repo. Fork PRs are refused, matching
+#     the self-hosted (CIRRUS) runner policy in _test-gpu.yml: fork code is never
+#     run on those runners. To test a fork PR, push it as a PRtest-* branch
+#     (.github/scripts/mk-prtest.sh) and comment on that PR.
+#
+# issue_comment workflows only fire from the default branch, so this file takes
+# effect once it is on master.
+
+name: "PR comment: /ci trigger"
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+jobs:
+  dispatch:
+    name: Dispatch /ci command
+    # Cheap pre-filter; the real permission check is in the script.
+    if: github.event.issue.pull_request && startsWith(github.event.comment.body, '/ci')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write        # gh workflow run
+      contents: read
+      issues: write         # reactions on the comment
+      pull-requests: write  # reply comment
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.issue.number }}
+      COMMENT_ID: ${{ github.event.comment.id }}
+      ACTOR: ${{ github.event.comment.user.login }}
+      # Never interpolate the comment body into the script: read it from env.
+      BODY: ${{ github.event.comment.body }}
+    steps:
+      # Default-branch copy of the option parser (never the PR's code).
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Dispatch workflows
+        shell: bash
+        run: |
+          set -euo pipefail
+          PARSE=.github/scripts/build-options.sh
+
+          # keyword -> "<kind> <workflow file> [input=value ...] [+KEY=VALUE ...]"
+          #   kind: ect | bfb | build | none (see header)
+          #   input=value  extra workflow_dispatch input
+          #   +KEY=VALUE   build option placed before the user's options
+          declare -A WORKFLOWS=(
+            [gcc-mpich]="ect test-gcc-mpich.yml"
+            [gcc-openmpi]="ect test-gcc-openmpi.yml"
+            [intel-mpich]="ect test-intel-mpich.yml"
+            [intel-openmpi]="ect test-intel-openmpi.yml"
+            [nvhpc-mpich]="ect test-nvhpc-mpich.yml"
+            [nvhpc-openmpi]="ect test-nvhpc-openmpi.yml"
+            [gpu-mpich]="ect test-gpu-mpich.yml"
+            [gpu-openmpi]="ect test-gpu-openmpi.yml"
+            [bfb-decomp]="bfb bfb-decomp.yml"
+            [bfb-io]="bfb bfb-io.yml"
+            [bfb-decomp-gpu]="bfb bfb-decomp-gpu.yml"
+            [bfb-io-gpu]="bfb bfb-io-gpu.yml"
+            [bfb-cpu-vs-gpu]="bfb bfb-nvhpc-cpu-vs-gpu.yml"
+            [build-gcc]="build build-custom.yml compiler=gcc"
+            [build-intel]="build build-custom.yml compiler=oneapi"
+            [build-nvhpc]="build build-custom.yml compiler=nvhpc"
+            [build-cuda]="build build-custom.yml compiler=nvhpc +OPENACC=true"
+            [compile-cuda]="none compile-nvhpc-cuda-mpich.yml"
+            [ect]="none ect-test.yml"
+            [unit]="none unit-tests.yml"
+            [coverage]="none coverage.yml"
+          )
+          declare -A KEYGROUPS=(
+            [cpu]="gcc-mpich gcc-openmpi intel-mpich intel-openmpi nvhpc-mpich nvhpc-openmpi"
+            [gpu]="gpu-mpich gpu-openmpi"
+            [bfb]="bfb-decomp bfb-io"
+            [bfb-gpu]="bfb-decomp-gpu bfb-io-gpu bfb-cpu-vs-gpu"
+            [build]="build-gcc build-intel build-nvhpc"
+          )
+          # kind -> build-options.sh constraint flags (mirror the reusable workflows)
+          declare -A CONSTRAINTS=(
+            [ect]="--core atmosphere --precision double --deny OPENACC,USE_PIO2"
+            [bfb]="--core atmosphere --deny OPENACC,USE_PIO2"
+            [build]=""
+          )
+
+          SERVER="${GITHUB_SERVER_URL}/${REPO}"
+          OUT=$(mktemp)
+
+          react() { gh api -X POST "repos/$REPO/issues/comments/$COMMENT_ID/reactions" \
+                      -f content="$1" >/dev/null || true; }
+          reply() { gh pr comment "$PR" --repo "$REPO" --body-file "$OUT"; }
+          cell()  { tr '\n|' '  ' <<<"$1" | sed 's/::error:://g; s/  *$//'; }
+
+          # --- Parse: first line only, must be "/ci" or "/ci <args>". ----------
+          line=$(printf '%s\n' "$BODY" | head -n1 | tr -d '\r')
+          if [[ ! $line =~ ^/[Cc][Ii]([[:space:]]|$) ]]; then
+            echo "Not a /ci command; ignoring."; exit 0
+          fi
+          read -ra TOKENS <<<"${line:3}"
+          KEYWORDS=() OPTIONS=()
+          for t in "${TOKENS[@]}"; do
+            if [[ $t == *=* ]]; then OPTIONS+=("$t"); else KEYWORDS+=("${t,,}"); fi
+          done
+          USER_OPTS="${OPTIONS[*]}"
+
+          # --- Permission: write, maintain or admin. ---------------------------
+          perm=$(gh api "repos/$REPO/collaborators/$ACTOR/permission" --jq .permission 2>/dev/null || echo none)
+          if [[ $perm != admin && $perm != write && $perm != maintain ]]; then
+            echo "@$ACTOR has '$perm' permission; /ci needs write access."
+            react -1
+            exit 0
+          fi
+          react eyes
+
+          # --- Help. -----------------------------------------------------------
+          if (( ${#KEYWORDS[@]} == 0 )) || [[ ${KEYWORDS[0]} == help ]]; then
+            {
+              echo "**\`/ci\` usage:** \`/ci <keyword> [<keyword> ...] [KEY=VALUE ...]\`"
+              echo
+              echo "| Keyword | Workflow | Build options |"
+              echo "|---|---|---|"
+              for k in $(printf '%s\n' "${!WORKFLOWS[@]}" | sort); do
+                read -r kind wf _ <<<"${WORKFLOWS[$k]}"
+                case $kind in
+                  ect)   o="atmosphere, double only" ;;
+                  bfb)   o="atmosphere only" ;;
+                  build) o="any" ;;
+                  none)  o="none" ;;
+                esac
+                echo "| \`$k\` | \`$wf\` | $o |"
+              done
+              for g in $(printf '%s\n' "${!KEYGROUPS[@]}" | sort); do
+                echo "| \`$g\` | ${KEYGROUPS[$g]} | |"
+              done
+              echo
+              echo "**Build options** (\`KEY=VALUE\`): $(sed -n "s/^ *\[\([A-Z0-9_]*\)\]='\(.*\)'$/\`\1\` = \2;/p" "$PARSE" | sed 's/|/ \/ /g' | paste -sd' ')"
+              echo "\`OPENACC\` and \`USE_PIO2\` are set by the test workflows; use them with \`build-*\` keywords."
+            } >"$OUT"
+            reply
+            exit 0
+          fi
+
+          # --- Check options once, before anything is dispatched. --------------
+          if ! err=$(bash "$PARSE" -- "$USER_OPTS" 2>&1 >/dev/null); then
+            { echo "Nothing run: invalid build options."; echo; echo '```'; echo "$err" | sed 's/::error:://'; echo '```'; } >"$OUT"
+            react confused; reply; exit 0
+          fi
+
+          # --- Resolve the PR's branch. ----------------------------------------
+          read -r state head_repo branch < <(gh api "repos/$REPO/pulls/$PR" \
+            --jq '[.state, .head.repo.full_name, .head.ref] | @tsv')
+          if [[ $state != open ]]; then
+            echo "PR #$PR is $state; nothing to run." >"$OUT"; react confused; reply; exit 0
+          fi
+          if [[ $head_repo != "$REPO" ]]; then
+            {
+              echo "\`/ci\` runs only for branches in \`$REPO\`; this PR's branch is in \`$head_repo\`."
+              echo "Push it as a \`PRtest-*\` branch (\`.github/scripts/mk-prtest.sh\`) and comment there."
+            } >"$OUT"
+            react confused; reply; exit 0
+          fi
+
+          # --- Expand groups, dedupe, validate keywords. -----------------------
+          declare -A SEEN=()
+          SELECTED=() UNKNOWN=()
+          for t in "${KEYWORDS[@]}"; do
+            if [[ -n ${KEYGROUPS[$t]:-} ]]; then read -ra expanded <<<"${KEYGROUPS[$t]}"; else expanded=("$t"); fi
+            for k in "${expanded[@]}"; do
+              if [[ -z ${WORKFLOWS[$k]:-} ]]; then UNKNOWN+=("$k"); continue; fi
+              [[ -n ${SEEN[$k]:-} ]] && continue
+              SEEN[$k]=1; SELECTED+=("$k")
+            done
+          done
+
+          # --- Dispatch. -------------------------------------------------------
+          ok=0 failed=0
+          {
+            echo "\`/ci\` from @$ACTOR on branch \`$branch\`${USER_OPTS:+ with \`$USER_OPTS\`}:"
+            echo
+            echo "| Keyword | Workflow | Build options | Status |"
+            echo "|---|---|---|---|"
+          } >"$OUT"
+          for k in "${SELECTED[@]}"; do
+            read -r kind wf extra <<<"${WORKFLOWS[$k]}"
+            read -ra extras <<<"$extra"
+            args=() opts=""
+            for e in "${extras[@]}"; do
+              if [[ $e == +* ]]; then opts+="${opts:+ }${e#+}"; else args+=(-f "$e"); fi
+            done
+            opts+="${opts:+${USER_OPTS:+ }}$USER_OPTS"
+            runs="$SERVER/actions/workflows/$wf?query=branch%3A$(jq -rn --arg b "$branch" '$b|@uri')"
+            row="| \`$k\` | [\`$wf\`]($runs) | ${opts:+\`$opts\`} |"
+
+            if [[ -n $opts ]]; then
+              if [[ $kind == none ]]; then
+                echo "$row not run: takes no build options |" >>"$OUT"; failed=$((failed + 1)); continue
+              fi
+              read -ra flags <<<"${CONSTRAINTS[$kind]}"
+              if ! err=$(bash "$PARSE" "${flags[@]}" -- "$opts" 2>&1 >/dev/null); then
+                echo "$row not run: $(cell "$err") |" >>"$OUT"; failed=$((failed + 1)); continue
+              fi
+              args+=(-f "build_options=$opts")
+            fi
+
+            if err=$(gh workflow run "$wf" --repo "$REPO" --ref "$branch" "${args[@]}" 2>&1); then
+              echo "$row dispatched |" >>"$OUT"; ok=$((ok + 1))
+            else
+              echo "$row failed: $(cell "$err") |" >>"$OUT"; failed=$((failed + 1))
+              echo "::warning::$k ($wf): $err"
+            fi
+          done
+          if (( ${#UNKNOWN[@]} )); then
+            echo >>"$OUT"
+            echo "Unknown keyword(s): \`${UNKNOWN[*]}\`. Comment \`/ci help\` for the list." >>"$OUT"
+          fi
+          (( ok + failed == 0 )) && sed -i '2,4d' "$OUT"   # no table rows: drop the header
+
+          if (( ok > 0 && failed == 0 && ${#UNKNOWN[@]} == 0 )); then react rocket; else react confused; fi
+          reply

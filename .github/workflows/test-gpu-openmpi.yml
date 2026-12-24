@@ -8,6 +8,11 @@ name: "NVHPC+OpenMPI (GPU)"
 on:
   workflow_dispatch:
     inputs:
+      build_options:
+        description: 'Extra MPAS build options, KEY=VALUE separated by spaces (e.g. DEBUG=true). See .github/scripts/build-options.sh.'
+        required: false
+        type: string
+        default: ''
       gpu_aware_mpi:
         description: 'Use GPU-aware MPI halo exchanges on the GPU (OpenACC) runs. Needs CUDA-enabled MPI in the container; set false to fall back to host-staged halos.'
         required: false
@@ -18,6 +23,7 @@ jobs:
   test:
     uses: ./.github/workflows/_test-gpu.yml
     with:
+      build-options: ${{ inputs.build_options }}
       gpu-aware-mpi: ${{ inputs.gpu_aware_mpi }}
       mpi: openmpi
 

@@ -1,0 +1,120 @@
+# Compile-only build of any MPAS core with custom make options.
+# GitHub-hosted runners only (no model run, no GPU), so any branch is safe to build.
+# Triggered by hand or by a "/ci build-*" PR comment (pr-comment-trigger.yml).
+#
+#   build_options examples:
+#     CORE=init_atmosphere
+#     PRECISION=double DEBUG=true
+#     OPENACC=true PRECISION=double        (compiler must be nvhpc; CUDA image)
+# Accepted keys and values: .github/scripts/build-options.sh.
+
+name: "Build: custom options (compile-only)"
+run-name: "Build ${{ inputs.compiler }}/${{ inputs.mpi }} ${{ inputs.build_options }}"
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      compiler:
+        description: 'Compiler family'
+        type: choice
+        options: [gcc, oneapi, nvhpc]
+        default: gcc
+      mpi:
+        description: 'MPI implementation'
+        type: choice
+        options: [mpich, openmpi]
+        default: mpich
+      build_options:
+        description: 'MPAS build options, KEY=VALUE separated by spaces (e.g. CORE=init_atmosphere PRECISION=double DEBUG=true)'
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  config:
+    name: Resolve config
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.container.outputs.image }}
+      core: ${{ steps.opts.outputs.core || 'atmosphere' }}
+      precision: ${{ steps.opts.outputs.precision || 'single' }}
+      openacc: ${{ steps.opts.outputs.openacc || 'false' }}
+      use-pio: ${{ steps.opts.outputs.use-pio || 'false' }}
+      make-options: ${{ steps.opts.outputs.make-options }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - name: Validate build options
+        id: opts
+        shell: bash
+        env:
+          BUILD_OPTIONS: ${{ inputs.build_options }}
+          COMPILER: ${{ inputs.compiler }}
+        run: |
+          set -euo pipefail
+          out=$(bash .github/scripts/build-options.sh -- "${BUILD_OPTIONS}")
+          echo "${out}" | tee -a "$GITHUB_OUTPUT"
+          if grep -qx 'openacc=true' <<<"${out}" && [ "${COMPILER}" != nvhpc ]; then
+            echo "::error::OPENACC=true requires compiler nvhpc (got ${COMPILER})"
+            exit 1
+          fi
+
+      - uses: ./.github/actions/resolve-container
+        id: container
+        with:
+          compiler: ${{ inputs.compiler }}
+          mpi: ${{ inputs.mpi }}
+          gpu: ${{ steps.opts.outputs.openacc == 'true' && 'cuda' || '' }}
+
+  compile:
+    needs: config
+    name: Compile (${{ inputs.compiler }}, ${{ inputs.mpi }}, ${{ needs.config.outputs.core }})
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ needs.config.outputs.image }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          submodules: 'true'
+          persist-credentials: false
+
+      - name: Build MPAS (${{ needs.config.outputs.core }}, ${{ needs.config.outputs.precision }})
+        id: build
+        uses: ./.github/actions/build-mpas
+        with:
+          compiler: ${{ inputs.compiler }}
+          core: ${{ needs.config.outputs.core }}
+          precision: ${{ needs.config.outputs.precision }}
+          openacc: ${{ needs.config.outputs.openacc }}
+          use-pio: ${{ needs.config.outputs.use-pio }}
+          make-options: ${{ needs.config.outputs.make-options }}
+          build-timeout: '45'
+
+      - name: Summary
+        shell: bash
+        env:
+          IMAGE: ${{ needs.config.outputs.image }}
+          CORE: ${{ needs.config.outputs.core }}
+          PRECISION: ${{ needs.config.outputs.precision }}
+          OPENACC: ${{ needs.config.outputs.openacc }}
+          USE_PIO: ${{ needs.config.outputs.use-pio }}
+          MAKE_OPTIONS: ${{ needs.config.outputs.make-options }}
+        run: |
+          {
+            echo "## Compile-only: ${CORE}_model"
+            echo
+            echo "| Setting | Value |"
+            echo "|---|---|"
+            echo "| Image | \`${IMAGE}\` |"
+            echo "| CORE | \`${CORE}\` |"
+            echo "| PRECISION | \`${PRECISION}\` |"
+            echo "| OPENACC | \`${OPENACC}\` |"
+            echo "| USE_PIO2 | \`${USE_PIO}\` |"
+            echo "| Other make options | \`${MAKE_OPTIONS:-none}\` |"
+          } >>"$GITHUB_STEP_SUMMARY"

@@ -31,6 +31,13 @@ on:
         required: false
         type: string
         default: ''
+      build-options:
+        description: >
+          Extra MPAS build options, space-separated KEY=VALUE (e.g. "DEBUG=true").
+          Validated by .github/scripts/build-options.sh; ECT needs CORE=atmosphere and double precision.
+        required: false
+        type: string
+        default: ''
 
 jobs:
   config:
@@ -39,6 +46,7 @@ jobs:
     outputs:
       image: ${{ steps.container.outputs.image }}
       ect-tag: ${{ steps.version.outputs.ect-tag }}
+      make-options: ${{ steps.opts.outputs.make-options }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
@@ -54,6 +62,16 @@ jobs:
           mpi: ${{ inputs.mpi }}
       - uses: ./.github/actions/mpas-version
         id: version
+      - name: Validate build options
+        id: opts
+        shell: bash
+        env:
+          BUILD_OPTIONS: ${{ inputs.build-options }}
+        run: |
+          bash .github/scripts/build-options.sh --core atmosphere --precision double --deny OPENACC,USE_PIO2 -- "${BUILD_OPTIONS}" >>"$GITHUB_OUTPUT"
+          if [ -n "${BUILD_OPTIONS}" ]; then
+            echo "**Build options:** \`${BUILD_OPTIONS}\`" >>"$GITHUB_STEP_SUMMARY"
+          fi
 
   build:
     needs: config
@@ -90,6 +108,7 @@ jobs:
           compiler: ${{ inputs.compiler }}
           use-pio: 'false'
           precision: double
+          make-options: ${{ needs.config.outputs.make-options }}
 
       - name: Upload executable
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

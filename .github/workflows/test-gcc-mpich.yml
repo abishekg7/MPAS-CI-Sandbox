@@ -5,6 +5,12 @@ name: "GNU+MPICH (CPU)"
 
 on:
   workflow_dispatch:
+    inputs:
+      build_options:
+        description: 'Extra MPAS build options, KEY=VALUE separated by spaces (e.g. DEBUG=true). See .github/scripts/build-options.sh.'
+        required: false
+        type: string
+        default: ''
   push:
     branches: [master, develop, 'PRtest-*', 'hotfix-*', 'hotfix/**']
   pull_request:
@@ -14,6 +20,7 @@ jobs:
   test:
     uses: ./.github/workflows/_test-compiler.yml
     with:
+      build-options: ${{ inputs.build_options }}
       compiler: gcc
       mpi: mpich
 

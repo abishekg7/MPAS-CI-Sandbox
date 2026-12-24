@@ -22,6 +22,13 @@ on:
         required: false
         type: boolean
         default: true
+      build-options:
+        description: >
+          Extra MPAS build options, space-separated KEY=VALUE (e.g. "DEBUG=true").
+          Validated by .github/scripts/build-options.sh; ECT needs CORE=atmosphere and double precision.
+        required: false
+        type: string
+        default: ''
       # Cross-repo inputs disabled until NCAR security review of running
       # external code on self-hosted CIRRUS runners is complete.
       # mpas-repository:
@@ -43,6 +50,7 @@ jobs:
       image: ${{ steps.container.outputs.image }}
       image-gpu: ${{ steps.gpu-container.outputs.image }}
       ect-tag: ${{ steps.version.outputs.ect-tag }}
+      make-options: ${{ steps.opts.outputs.make-options }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -63,6 +71,16 @@ jobs:
           gpu: cuda
       - uses: ./.github/actions/mpas-version
         id: version
+      - name: Validate build options
+        id: opts
+        shell: bash
+        env:
+          BUILD_OPTIONS: ${{ inputs.build-options }}
+        run: |
+          bash .github/scripts/build-options.sh --core atmosphere --precision double --deny OPENACC,USE_PIO2 -- "${BUILD_OPTIONS}" >>"$GITHUB_OUTPUT"
+          if [ -n "${BUILD_OPTIONS}" ]; then
+            echo "**Build options:** \`${BUILD_OPTIONS}\`" >>"$GITHUB_STEP_SUMMARY"
+          fi
 
   build:
     needs: config
@@ -107,6 +125,7 @@ jobs:
           use-pio: 'false'
           openacc: 'true'
           precision: double
+          make-options: ${{ needs.config.outputs.make-options }}
 
       - name: Upload executable
         uses: actions/upload-artifact@v6

@@ -21,10 +21,20 @@ inputs:
     description: 'Build timeout in minutes'
     required: false
     default: '20'
+  core:
+    description: 'MPAS core to build (make CORE=...): atmosphere, init_atmosphere, test, sw, ...'
+    required: false
+    default: 'atmosphere'
+  make-options:
+    description: >
+      Extra make variables, space-separated KEY=VALUE (e.g. "DEBUG=true OPENMP=true").
+      Set CORE, PRECISION, OPENACC and PIO through their own inputs, not here.
+    required: false
+    default: ''
 
 outputs:
   executable:
-    description: 'Path to built executable'
+    description: 'Path to built executable (<core>_model)'
     value: ${{ steps.build.outputs.executable }}
 
 runs:
@@ -33,6 +43,9 @@ runs:
     - name: Build MPAS-A
       id: build
       shell: bash
+      env:
+        CORE: ${{ inputs.core }}
+        MAKE_OPTIONS: ${{ inputs.make-options }}
       run: |
         # Source container environment if available
         # This sets NETCDF, PNETCDF, PIO, and other library paths
@@ -88,6 +101,26 @@ runs:
         echo "  USE_PIO2: ${USE_PIO2}"
         echo "  OPENACC: ${OPENACC:-false}"
         echo "  PRECISION: ${{ inputs.precision }}"
+        echo "  CORE: ${CORE}"
+        echo "  Make options: ${MAKE_OPTIONS:-<none>}"
+
+        # Inputs reach make unquoted: accept only plain names and KEY=VALUE words.
+        if [[ ! ${CORE} =~ ^[a-z_]+$ ]] || [ ! -d "src/core_${CORE}" ]; then
+          echo "::error::Unknown MPAS core '${CORE}' (no src/core_${CORE})"
+          exit 1
+        fi
+        read -ra MAKE_OPTS <<<"${MAKE_OPTIONS}"
+        for opt in "${MAKE_OPTS[@]}"; do
+          if [[ ! ${opt} =~ ^[A-Z][A-Z0-9_]*=[A-Za-z0-9_.+-]*$ ]]; then
+            echo "::error::make-options entry '${opt}' is not KEY=VALUE"
+            exit 1
+          fi
+          case "${opt%%=*}" in
+            CORE|PRECISION|OPENACC|USE_PIO2)
+              echo "::error::Set ${opt%%=*} through its own build-mpas input, not make-options"
+              exit 1 ;;
+          esac
+        done
         
         # Settings from .github/ci-config.env — edit that file to change targets/workarounds
         CI_CONFIG="${GITHUB_WORKSPACE}/.github/ci-config.env"
@@ -125,17 +158,19 @@ runs:
         fi
 
         timeout ${{ inputs.build-timeout }}m \
-          make ${MAKE_TARGET} CORE=atmosphere ${EXTRA_MAKE_FLAGS} ${PRECISION_FLAG} --jobs ${MAKE_J_PROCS:-$(nproc)}
+          make ${MAKE_TARGET} CORE=${CORE} ${EXTRA_MAKE_FLAGS} ${PRECISION_FLAG} "${MAKE_OPTS[@]}" --jobs ${MAKE_J_PROCS:-$(nproc)}
         
         # Set output
-        echo "executable=$(pwd)/atmosphere_model" >> $GITHUB_OUTPUT
+        echo "executable=$(pwd)/${CORE}_model" >> $GITHUB_OUTPUT
 
     - name: Verify executable
       shell: bash
+      env:
+        EXE: ${{ inputs.core }}_model
       run: |
-        if [ ! -f atmosphere_model ]; then
-          echo "ERROR: atmosphere_model not found!"
+        if [ ! -f "${EXE}" ]; then
+          echo "ERROR: ${EXE} not found!"
           exit 1
         fi
-        ls -la atmosphere_model
-        file atmosphere_model
+        ls -la "${EXE}"
+        file "${EXE}"

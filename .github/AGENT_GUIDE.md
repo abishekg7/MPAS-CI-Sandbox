@@ -40,6 +40,8 @@ This is `NCAR/MPAS-Model-CI`, a fork of `MPAS-Dev/MPAS-Model`. The MPAS source c
     ├── test-gpu-mpich.yml       # Caller: NVHPC+MPICH GPU (dispatch-only)
     ├── test-gpu-openmpi.yml     # Caller: NVHPC+OpenMPI GPU (dispatch-only)
     ├── compile-nvhpc-cuda-mpich.yml  # NVHPC+MPICH+CUDA compile-only (GA-hosted)
+    ├── build-custom.yml         # Compile-only, any CORE/PRECISION/make options (GA-hosted)
+    ├── pr-comment-trigger.yml   # "/ci <keywords> [KEY=VALUE ...]" PR comments → dispatch
     ├── profile-gpu-nsight.yml        # Nsight Systems profile on CIRRUS (dispatch-only)
     ├── ect-test.yml             # Standalone ECT (debugging)
     ├── ect-ensemble-gen.yml     # Generate ensemble summary (manual, expensive)
@@ -106,6 +108,17 @@ Runs on **GitHub-hosted** `ubuntu-latest` inside `CONTAINER_IMAGE_GPU` (NVHPC + 
 
 **`workflow_dispatch` only** on `CIRRUS-4x8-gpu` (same security model as `test-gpu-*.yml`). Resolves the CUDA container, builds OpenACC MPAS-A, downloads a test case, and overrides **`config_run_duration` only** (`config_dt` is never changed — it is set by science for each resolution). Defaults use the **240km** test archive with **`0_01:00:00`**, i.e. **three timesteps** for the stock **240km** case (`config_dt = 1200s`, same duration convention as BFB on 240km). The profile job runs `.github/actions/setup-nsight-systems` so a working **`nsys`** is available: if the image already exposes Nsight Systems or CUDA `nsys`, that is used; otherwise the **`nsight-systems-cli`** RPM set is installed from NVIDIA’s devtools repo (Alma/RHEL-family images), with downloaded RPMs cached under `.cache/nsight-systems-rpms` (bump `NSYS_CLI_CACHE_VERSION` in `ci-config.env` to invalidate). Then `.github/scripts/run-nsys-profile.sh` runs `nsys profile --trace=cuda,nvtx,osrt --stats=true` around `mpirun`. Uploads the session file (`.nsys-rep` / `.qdrep`) and `nsys stats` text with **3-day** artifact retention. For other resolutions, set `run_duration` to at least one timestep for that case’s `config_dt`.
 
+### Build options and `/ci` PR comments
+
+Test callers (`test-*`, `bfb-*`) and `build-custom.yml` take a `build_options` dispatch input: MPAS make options as space-separated `KEY=VALUE` (e.g. `DEBUG=true PRECISION=double`). `.github/scripts/build-options.sh` is the single allowlist of keys and values (`CORE`, `PRECISION`, `DEBUG`, `OPENMP`, `OPENACC`, `USE_PIO2`, `AUTOCLEAN`, `GEN_F90`); each reusable workflow's `config` job runs it with that workflow's limits and fails before building if an option cannot apply:
+
+- **ECT** (`_test-compiler`, `_test-gpu`): `CORE=atmosphere` and `PRECISION=double` only (ECT perturbations need double precision). Never relax this to make a run pass.
+- **BFB** (`_test-bfb`): `CORE=atmosphere` only; `PRECISION` overrides the caller's `precision`.
+- **`build-custom.yml`**: anything in the allowlist; `OPENACC=true` (nvhpc only) selects the CUDA image. Compile-only on GitHub-hosted runners.
+- `OPENACC` and `USE_PIO2` are fixed by the test workflows (runner and variant selection), so only `build-custom.yml` accepts them.
+
+`pr-comment-trigger.yml` turns a PR comment such as `/ci cpu bfb DEBUG=true` or `/ci build CORE=init_atmosphere` into `workflow_dispatch` runs on the PR's head branch (`/ci help` lists keywords). It runs only for commenters with write access and only for branches in this repo (fork PRs go through `PRtest-*`). Its keyword table records each workflow's kind (`ect`/`bfb`/`build`/`none`) and mirrors the limits above, so keep the two in step when adding a keyword or a workflow.
+
 ### Other Workflows
 
 - **ect-test.yml** — standalone 3-member ECT (gcc/openmpi). Kept for debugging.
@@ -168,7 +181,7 @@ Container facts:
 ## Composite Actions
 
 ### build-mpas
-Compiles MPAS-A. Sources `ci-config.env` for make target and workaround flags. Installs `cpp` if missing. For NVHPC, patches `-tp=px` for portable binaries.
+Compiles MPAS (`core` input, default `atmosphere`; output executable `<core>_model`). Extra make variables go in `make-options` (`KEY=VALUE` words; `CORE`, `PRECISION`, `OPENACC`, `USE_PIO2` have their own inputs). Sources `ci-config.env` for make target and workaround flags. Installs `cpp` if missing. For NVHPC, patches `-tp=px` for portable binaries.
 
 ### resolve-container
 Resolves a container image name from `ci-config.env` templates. Accepts `compiler`, `mpi`, and optional `gpu` inputs. Checks for per-compiler overrides before falling back to the default template.

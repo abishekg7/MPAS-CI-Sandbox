@@ -65,6 +65,13 @@ on:
         required: false
         type: number
         default: 0
+      build-options:
+        description: >
+          Extra MPAS build options, space-separated KEY=VALUE (e.g. "DEBUG=true").
+          Validated by .github/scripts/build-options.sh; BFB needs CORE=atmosphere; PRECISION overrides the precision input.
+        required: false
+        type: string
+        default: ''
       gpu:
         description: 'If true, CUDA image + OpenACC build + CIRRUS GPU runners (requires compiler nvhpc). Same security model as _test-gpu — use workflow_dispatch only.'
         required: false
@@ -78,10 +85,23 @@ jobs:
     outputs:
       build_matrix: ${{ steps.matrices.outputs.build_matrix }}
       run_variants: ${{ steps.matrices.outputs.run_variants }}
+      precision: ${{ steps.opts.outputs.precision || inputs.precision }}
+      make-options: ${{ steps.opts.outputs.make-options }}
     steps:
       - uses: actions/checkout@v5
         with:
           sparse-checkout: .github
+
+      - name: Validate build options
+        id: opts
+        shell: bash
+        env:
+          BUILD_OPTIONS: ${{ inputs.build-options }}
+        run: |
+          bash .github/scripts/build-options.sh --core atmosphere --deny OPENACC,USE_PIO2 -- "${BUILD_OPTIONS}" >>"$GITHUB_OUTPUT"
+          if [ -n "${BUILD_OPTIONS}" ]; then
+            echo "**Build options:** \`${BUILD_OPTIONS}\`" >>"$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Validate GPU BFB inputs
         if: ${{ inputs.gpu == 'true' }}
@@ -237,7 +257,8 @@ jobs:
           compiler: ${{ inputs.compiler }}
           use-pio: ${{ matrix.build_tag == 'pio' && 'true' || 'false' }}
           openacc: ${{ matrix.openacc && 'true' || 'false' }}
-          precision: ${{ inputs.precision }}
+          precision: ${{ needs.config.outputs.precision }}
+          make-options: ${{ needs.config.outputs.make-options }}
 
       - name: Upload executable
         uses: actions/upload-artifact@v6
