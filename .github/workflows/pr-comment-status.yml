@@ -1,0 +1,87 @@
+# Show manually dispatched CI runs (from "/ci" PR comments or the "Run workflow"
+# button) in the checks list at the bottom of the PR.
+#
+# workflow_dispatch runs are not attached to a pull request, so GitHub does not
+# list them there. This workflow posts a commit status on the commit each run
+# tested: "pending" when the run starts, then its result, linking to the run.
+# The PR shows the statuses of its head commit.
+#
+# Status context: "/ci: <run title>". The run title is the workflow name, or
+# for build-custom.yml its run-name ("Build gcc/mpich CORE=..."), so each
+# compiler and option set gets its own line. Re-running the same test workflow
+# on the same commit (e.g. with different build options) reuses its line; the
+# last update wins.
+#
+# Add a workflow here when you add a /ci keyword (pr-comment-trigger.yml):
+# workflow_run matches workflows by their `name:`. Like issue_comment, this
+# fires only from the copy on the default branch.
+
+name: "PR comment: /ci status"
+
+on:
+  workflow_run:
+    types: [requested, completed]
+    workflows:
+      - "GNU+MPICH (CPU)"
+      - "GNU+OpenMPI (CPU)"
+      - "Intel+MPICH (CPU)"
+      - "Intel+OpenMPI (CPU)"
+      - "NVHPC+MPICH (CPU)"
+      - "NVHPC+OpenMPI (CPU)"
+      - "NVHPC+MPICH (GPU)"
+      - "NVHPC+OpenMPI (GPU)"
+      - "BFB: Decomposition (1 vs 4 ranks)"
+      - "BFB: I/O (SMIOL vs PIO)"
+      - "BFB: Decomposition GPU (1 vs 4 ranks)"
+      - "BFB: I/O GPU (SMIOL vs PIO)"
+      - "BFB: NVHPC CPU vs GPU (OpenACC)"
+      - "Build: custom options (compile-only)"
+      - "NVHPC+MPICH+CUDA (compile-only)"
+      - "Ensemble Consistency Test (ECT)"
+      - "Unit Tests"
+      - "Code Coverage"
+
+permissions:
+  contents: read
+
+jobs:
+  status:
+    name: Post commit status
+    # push / pull_request runs already appear as PR checks.
+    if: github.event.workflow_run.event == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      statuses: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      # Run metadata only; never interpolate it into the script.
+      ACTION: ${{ github.event.action }}
+      SHA: ${{ github.event.workflow_run.head_sha }}
+      TITLE: ${{ github.event.workflow_run.display_title }}
+      URL: ${{ github.event.workflow_run.html_url }}
+      CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+      BRANCH: ${{ github.event.workflow_run.head_branch }}
+    steps:
+      - name: Post status
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ $ACTION == requested ]]; then
+            state=pending desc="Running on $BRANCH"
+          else
+            case $CONCLUSION in
+              success|neutral|skipped)       state=success ;;
+              cancelled|stale|action_required) state=error ;;
+              *)                             state=failure ;;  # failure, timed_out, startup_failure
+            esac
+            desc="${CONCLUSION:-unknown} on $BRANCH"
+          fi
+          context="/ci: ${TITLE}"
+          echo "${SHA:0:12} ${context} -> ${state} (${desc})"
+          gh api -X POST "repos/$REPO/statuses/$SHA" \
+            -f state="$state" \
+            -f context="${context:0:255}" \
+            -f description="${desc:0:140}" \
+            -f target_url="$URL" >/dev/null

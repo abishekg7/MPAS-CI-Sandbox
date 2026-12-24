@@ -42,6 +42,7 @@ This is `NCAR/MPAS-Model-CI`, a fork of `MPAS-Dev/MPAS-Model`. The MPAS source c
     ├── compile-nvhpc-cuda-mpich.yml  # NVHPC+MPICH+CUDA compile-only (GA-hosted)
     ├── build-custom.yml         # Compile-only, any CORE/PRECISION/make options (GA-hosted)
     ├── pr-comment-trigger.yml   # "/ci <keywords> [KEY=VALUE ...]" PR comments → dispatch
+    ├── pr-comment-status.yml    # Dispatched runs → "/ci: ..." commit statuses on the PR
     ├── profile-gpu-nsight.yml        # Nsight Systems profile on CIRRUS (dispatch-only)
     ├── ect-test.yml             # Standalone ECT (debugging)
     ├── ect-ensemble-gen.yml     # Generate ensemble summary (manual, expensive)
@@ -118,6 +119,8 @@ Test callers (`test-*`, `bfb-*`) and `build-custom.yml` take a `build_options` d
 - `OPENACC` and `USE_PIO2` are fixed by the test workflows (runner and variant selection), so only `build-custom.yml` accepts them.
 
 `pr-comment-trigger.yml` turns a PR comment such as `/ci cpu bfb DEBUG=true` or `/ci build CORE=init_atmosphere` into `workflow_dispatch` runs on the PR's head branch (`/ci help` lists keywords). It runs only for commenters with write access and only for branches in this repo (fork PRs go through `PRtest-*`). Its keyword table records each workflow's kind (`ect`/`bfb`/`build`/`none`) and mirrors the limits above, so keep the two in step when adding a keyword or a workflow.
+
+Dispatched runs are not PR checks by themselves. `pr-comment-status.yml` (`workflow_run`, `requested` and `completed`) posts a commit status on each `workflow_dispatch` run's head commit, context `/ci: <run title>`, so results show in the PR's checks list. It matches workflows by `name:`: when you add a `/ci` keyword for a new workflow, add its name to that list too.
 
 ### Other Workflows
 

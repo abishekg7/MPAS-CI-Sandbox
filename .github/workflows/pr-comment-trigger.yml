@@ -12,8 +12,8 @@
 # The command must be the first line of a new comment. Each keyword maps to a
 # workflow_dispatch workflow (see WORKFLOWS / KEYGROUPS below), which is
 # dispatched on the PR's head branch, so the workflow files and code of that
-# branch are what runs. The runs appear under the Actions tab, not as PR checks;
-# the bot replies with links.
+# branch are what runs. The bot replies with links, and pr-comment-status.yml
+# shows each run as a "/ci: ..." commit status in the PR's checks list.
 #
 # Build options (KEY=VALUE) are validated by .github/scripts/build-options.sh
 # and passed as the build_options input. What each kind of workflow accepts:
@@ -242,6 +242,10 @@ jobs:
               echo "::warning::$k ($wf): $err"
             fi
           done
+          if (( ok > 0 )); then
+            echo >>"$OUT"
+            echo "Results appear as \`/ci: …\` checks at the bottom of this PR (posted by \`pr-comment-status.yml\`)." >>"$OUT"
+          fi
           if (( ${#UNKNOWN[@]} )); then
             echo >>"$OUT"
             echo "Unknown keyword(s): \`${UNKNOWN[*]}\`. Comment \`/ci help\` for the list." >>"$OUT"
