@@ -218,6 +218,11 @@ jobs:
           [ -n "${PREFIX}" ] || { echo "::error::no config_block_decomp_file_prefix in ${RES} namelist"; exit 1; }
           jq --arg prefix "${PREFIX}" '. + {partition_prefix: $prefix}' case-info/times.json > case-info/info.json
           rm case-info/times.json
+          # Same as key=value lines for the run jobs, whose containers have no jq.
+          # MPAS file names write times as YYYY-MM-DD_hh.mm.ss.
+          jq -r 'to_entries[] | "\(.key)=\(.value)"' case-info/info.json > case-info/info.env
+          jq -r '"mid_restart=restart.\(.mid | gsub(":"; ".")).nc", "end_restart=restart.\(.end | gsub(":"; ".")).nc"' \
+            case-info/info.json >> case-info/info.env
 
           for n in ${RANKS}; do
             (( n > 1 )) || continue                      # 1 rank reads no partition file
@@ -328,20 +333,15 @@ jobs:
           RANKS: ${{ matrix.ranks }}
         run: |
           set -euo pipefail
-          for k in start mid end full first second partition_prefix; do
-            echo "${k}=$(jq -r ".${k}" case-info/info.json)" >>"$GITHUB_OUTPUT"
-          done
-          # MPAS file names write times as YYYY-MM-DD_hh.mm.ss
-          MID=$(jq -r .mid case-info/info.json); END=$(jq -r .end case-info/info.json)
-          echo "mid_restart=restart.${MID//:/.}.nc" >>"$GITHUB_OUTPUT"
-          echo "end_restart=restart.${END//:/.}.nc" >>"$GITHUB_OUTPUT"
+          # info.env is written by the prepare job (no jq in the containers).
+          cat case-info/info.env | tee -a "$GITHUB_OUTPUT"
+          PREFIX=$(sed -n 's/^partition_prefix=//p' case-info/info.env)
           PART=''
           if (( RANKS > 1 )); then
-            PART="case-info/$(jq -r .partition_prefix case-info/info.json)${RANKS}"
+            PART="case-info/${PREFIX}${RANKS}"
             [ -f "${PART}" ] || { echo "::error::${PART} missing"; exit 1; }
           fi
-          echo "partition=${PART}" >>"$GITHUB_OUTPUT"
-          jq . case-info/info.json
+          echo "partition=${PART}" | tee -a "$GITHUB_OUTPUT"
 
       # --- base / mpi / omp: one run over the whole duration ---------------
       - name: Run MPAS-A (${{ matrix.label }})

@@ -16,12 +16,6 @@ on:
       - 'src/**'
       - 'tests/**'
       - '.github/workflows/unit-tests.yml'
-  push:
-    branches: [master, develop, 'hotfix-*', 'hotfix/**']
-    paths:
-      - 'src/**'
-      - 'tests/**'
-      - '.github/workflows/unit-tests.yml'
   workflow_dispatch:
 
 jobs:

@@ -11,8 +11,6 @@ on:
         required: false
         type: string
         default: ''
-  push:
-    branches: ['PRtest-*', 'hotfix-*', 'hotfix/**']
   pull_request:
     branches: [master, develop, 'hotfix-*', 'hotfix/**']
 

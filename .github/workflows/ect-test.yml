@@ -11,8 +11,6 @@
 name: Ensemble Consistency Test (ECT)
 
 on:
-  push:
-    branches: [master]
   workflow_dispatch:
     inputs:
       mpas-repository:

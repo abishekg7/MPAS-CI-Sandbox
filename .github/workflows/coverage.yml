@@ -15,8 +15,6 @@ on:
         description: 'Git ref (branch, tag, or SHA) in the MPAS source repo'
         required: false
         default: ''
-  push:
-    branches: [master, develop]
 
 jobs:
   config:
